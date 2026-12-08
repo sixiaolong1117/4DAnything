@@ -24,12 +24,13 @@ def partial_warm_start(
     prefix: str = "_base_models.generator.reverse_fn.backbone.",
     verbose: bool = True,
     raw_checkpoint: Optional[Dict[str, Any]] = None,
+    mmap: bool = False,
 ) -> Dict[str, int]:
     """Load a released `*generator.ckpt` backbone into `model` (strict=False).
     For our inflated-attention models this is 1:1 (0 missing/unexpected).
     Also accepts a raw backbone state_dict (our released ss.pt / slat.pt)."""
     raw = (raw_checkpoint if raw_checkpoint is not None else
-           torch.load(ckpt_path, map_location="cpu", weights_only=False))
+           torch.load(ckpt_path, map_location="cpu", weights_only=True, mmap=mmap))
     raw = raw.get("state_dict", raw)
     sd = {k[len(prefix):]: v for k, v in raw.items() if k.startswith(prefix)}
     if not sd:

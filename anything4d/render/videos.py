@@ -9,6 +9,7 @@ from PIL import Image, ImageDraw
 
 from anything4d.io.gaussians import load_gaussians
 from anything4d.render.gaussians import cat, intrinsics, layout_matrix, look_at, render, transform
+from anything4d.runtime import resolve_device
 
 
 def writer(path, W, H, fps):
@@ -34,7 +35,7 @@ def rotate(v, axis, ang):
     return v * np.cos(ang) + np.cross(axis, v) * np.sin(ang) + axis * (axis @ v) * (1 - np.cos(ang))
 
 
-def multiview(R, frames, lay, out, fps, tile, n_views=4):
+def multiview(R, frames, lay, out, fps, tile, n_views=4, *, device="auto"):
     """Rows: canonical G*, deformed object at frame t; columns: input + n_views azimuths about the input camera's up axis."""
     can = load_gaussians(os.path.join(R, "canonical.npz"))
     A0, _, _ = layout_matrix(lay[0])
@@ -43,30 +44,31 @@ def multiview(R, frames, lay, out, fps, tile, n_views=4):
     views = [look_at(c - d * rotate(fwd, up, 2 * np.pi * j / n_views), c, up) for j in range(n_views)]
     W, H = tile * (n_views + 1), tile * 2
     w = writer(out, W, H, fps)
-    top = [label(render(can, v, K, tile, tile), f"canonical G*  {360 * j // n_views} deg") for j, v in enumerate(views)]
+    top = [label(render(can, v, K, tile, tile, device=device), f"canonical G*  {360 * j // n_views} deg") for j, v in enumerate(views)]
     for t, fr in enumerate(frames):
         g = load_gaussians(os.path.join(R, "object", f"{t:04d}.npz"))
-        bot = [label(render(g, v, K, tile, tile), f"frame {t}  {360 * j // n_views} deg") for j, v in enumerate(views)]
+        bot = [label(render(g, v, K, tile, tile, device=device), f"frame {t}  {360 * j // n_views} deg") for j, v in enumerate(views)]
         img = np.concatenate([np.concatenate([fit(fr, tile, tile)] + top, 1),
                               np.concatenate([np.full((tile, tile, 3), 255, np.uint8)] + bot, 1)], 0)
         w.send(np.ascontiguousarray(img))
     w.close()
 
 
-def camera_view(R, frames, lay, Kpx, out, fps):
+def camera_view(R, frames, lay, Kpx, out, fps, *, device="auto"):
     """Input | object rendered in the input camera (white) | the same render over the input."""
     H, W = frames[0].shape[:2]
     w = writer(out, W * 3, H, fps)
     for t, fr in enumerate(frames):
         A, b, s = layout_matrix(lay[t])
-        img, al = render(transform(load_gaussians(os.path.join(R, "object", f"{t:04d}.npz")), A, b, s), np.eye(4), Kpx[t], W, H, with_alpha=True)
+        img, al = render(transform(load_gaussians(os.path.join(R, "object", f"{t:04d}.npz")), A, b, s),
+                         np.eye(4), Kpx[t], W, H, with_alpha=True, device=device)
         over = (img * al[..., None] + fr * (1 - al[..., None])).astype(np.uint8)
         w.send(np.ascontiguousarray(np.concatenate([fr, img, over], 1)))
     w.close()
 
 
 def scene_videos(R, P, frames, lay, out_prefix, fps, width=1280, loops=2, orbit_deg=30.0, scene_scale=0.0012,
-                 conf_min=1.0, depth_max_pct=97.0, mask_dilate=9, max_scene=3_000_000, inset_frac=0.3):
+                 conf_min=1.0, depth_max_pct=97.0, mask_dilate=9, max_scene=3_000_000, inset_frac=0.3, *, device="auto"):
     """The object placed in the VGGT-Omega scene, expressed in frame 0's camera: input-camera follow and an orbit."""
     import cv2
     z = np.load(os.path.join(P, "scene.npz"))
@@ -98,11 +100,12 @@ def scene_videos(R, P, frames, lay, out_prefix, fps, width=1280, loops=2, orbit_
     iw = int(W * inset_frac); ih = int(round(iw * frames[0].shape[0] / frames[0].shape[1]))
     if ih > 0.45 * H: ih = int(0.45 * H); iw = int(round(ih * frames[0].shape[1] / frames[0].shape[0]))
     ins = [np.asarray(Image.fromarray(f).resize((iw, ih), Image.LANCZOS)) for f in frames]
-    dev = "cuda"; T = lambda x: torch.as_tensor(np.ascontiguousarray(x), dtype=torch.float32, device=dev)
+    device = resolve_device(device)
+    T = lambda x: torch.as_tensor(np.ascontiguousarray(x), dtype=torch.float32, device=device)
     sm = T(scene["xyz"])
 
     def cull(o, view, so):
-        ed, al = render(o, view, K, W, H, mode="ED")
+        ed, al = render(o, view, K, W, H, mode="ED", device=device)
         a_ = al; d = torch.where(a_ > 0.05, ed, torch.full_like(a_, 1e9))
         r = max(3, W // 100) | 1; a_ = Fn.max_pool2d(a_[None, None], r, 1, r // 2)[0, 0]; d = -Fn.max_pool2d(-d[None, None], r, 1, r // 2)[0, 0]
         Vt = T(view); X = sm @ Vt[:3, :3].T + Vt[:3, 3]; zz = X[:, 2]
@@ -116,7 +119,7 @@ def scene_videos(R, P, frames, lay, out_prefix, fps, width=1280, loops=2, orbit_
         so = T(scene["opacity"])
         if near > 0: Vt = T(view); so = torch.where(sm @ Vt[2, :3] + Vt[2, 3] < near, torch.zeros_like(so), so)
         so = cull(objs[t], view, so)
-        img = render(cat([{**scene, "opacity": so.cpu().numpy()}, objs[t]]), view, K, W, H)
+        img = render(cat([{**scene, "opacity": so.cpu().numpy()}, objs[t]]), view, K, W, H, device=device)
         im = ins[t]; bw = max(2, W // 400); g = W // 60
         img[g - bw:g + im.shape[0] + bw, g - bw:g + im.shape[1] + bw] = 255; img[g:g + im.shape[0], g:g + im.shape[1]] = im
         return img

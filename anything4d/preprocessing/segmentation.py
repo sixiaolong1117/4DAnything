@@ -1,15 +1,18 @@
 """Object masks: SAM 2.1 video tracking prompted by a salient-object box (default), a Grounding-DINO box, or user input."""
 import numpy as np
+from anything4d.runtime import empty_cache, resolve_device
 
 DINO_ID = "IDEA-Research/grounding-dino-base"
 SAM2_ID = "facebook/sam2.1-hiera-large"
 
 
-def detect_box(im, prompt, dev="cuda"):
+def detect_box(im, prompt, dev="auto"):
     """Highest-scoring Grounding-DINO box for a text prompt."""
     import torch
     from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor
-    det = AutoModelForZeroShotObjectDetection.from_pretrained(DINO_ID).to(dev).eval()
+    dev = resolve_device(dev)
+    kwargs = {"disable_custom_kernels": True} if dev.type != "cuda" else {}
+    det = AutoModelForZeroShotObjectDetection.from_pretrained(DINO_ID, **kwargs).to(dev).eval()
     proc = AutoProcessor.from_pretrained(DINO_ID)
     inp = proc(images=im, text=f"a {prompt}.", return_tensors="pt").to(dev)
     with torch.no_grad():
@@ -17,17 +20,19 @@ def detect_box(im, prompt, dev="cuda"):
     r = proc.post_process_grounded_object_detection(out, inp.input_ids, threshold=0.25, text_threshold=0.2,
                                                     target_sizes=[im.size[::-1]])[0]
     del det
-    torch.cuda.empty_cache()
+    empty_cache(dev)
     assert len(r["scores"]), f"Grounding-DINO found no '{prompt}'; try another --prompt, or pass --box / --point"
     k = int(r["scores"].argmax())
     return [float(v) for v in r["boxes"][k].tolist()], float(r["scores"][k])
 
 
-def salient_box(im):
+def salient_box(im, device="auto"):
     """Box + interior point of the largest BiRefNet salient component (the object when no prompt is given)."""
     from rembg import new_session, remove
     from scipy import ndimage as ndi
-    sal = np.asarray(remove(im, session=new_session("birefnet-general"), only_mask=True).convert("L")) >= 128
+    device = resolve_device(device)
+    kwargs = {"providers": ["CPUExecutionProvider"]} if device.type != "cuda" else {}
+    sal = np.asarray(remove(im, session=new_session("birefnet-general", **kwargs), only_mask=True).convert("L")) >= 128
     lab, n = ndi.label(sal)
     assert n, "no salient object found; pass --prompt, --box or --point"
     big = lab == (1 + int(np.argmax(ndi.sum(sal, lab, range(1, n + 1)))))
@@ -36,27 +41,28 @@ def salient_box(im):
     return [float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max())], [float(px), float(py)]
 
 
-def predict_masks(frames, prompt=None, box=None, points=None, prompt_frame=None):
+def predict_masks(frames, prompt=None, box=None, points=None, prompt_frame=None, *, device="auto"):
     """SAM 2.1 video masks prompted on `prompt_frame` (default: middle) by, in order of precedence: a given box and/or
     clicks, a Grounding-DINO box for the text `prompt`, or (default) the most salient object's box and centre click."""
     import torch
     from transformers import Sam2VideoModel, Sam2VideoProcessor
+    dev = resolve_device(device)
     W, H = frames[0].size
     f0 = len(frames) // 2 if prompt_frame is None else prompt_frame
     info = {"frame": f0}
     if box is None and not points:
         if prompt:
-            box, info["score"] = detect_box(frames[f0], prompt)
+            box, info["score"] = detect_box(frames[f0], prompt, dev)
             info["prompt"] = prompt
         else:
-            box, pt = salient_box(frames[f0])
+            box, pt = salient_box(frames[f0], dev)
             points = [pt]
             info["prompt"] = "auto (salient object)"
     info.update(box=box, points=points)
-    dev = "cuda"
-    sam = Sam2VideoModel.from_pretrained(SAM2_ID).to(dev, dtype=torch.bfloat16)
+    dtype = torch.float32 if dev.type == "cpu" else torch.bfloat16
+    sam = Sam2VideoModel.from_pretrained(SAM2_ID).to(dev, dtype=dtype).eval()
     proc = Sam2VideoProcessor.from_pretrained(SAM2_ID)
-    sess = proc.init_video_session(video=frames, inference_device=dev, dtype=torch.bfloat16)
+    sess = proc.init_video_session(video=frames, inference_device=dev, dtype=dtype)
     kw = {}
     if box is not None:
         kw["input_boxes"] = [[list(map(float, box))]]
@@ -71,5 +77,5 @@ def predict_masks(frames, prompt=None, box=None, points=None, prompt_frame=None)
                 m = proc.post_process_masks([o.pred_masks], original_sizes=[[H, W]], binarize=False)[0]
                 logits[o.frame_idx] = m[0, 0].float().cpu().numpy()
     del sess, sam
-    torch.cuda.empty_cache()
+    empty_cache(dev)
     return [logits[t] > 0 if t in logits else np.zeros((H, W), bool) for t in range(len(frames))], info

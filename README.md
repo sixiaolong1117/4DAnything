@@ -80,6 +80,33 @@ bash scripts/download_checkpoints.sh
 | SAM 3D Objects, object scale | `checkpoints/sam3d_objscale/` |
 | 4DAnything (`ss.pt`, `slat.pt`, `decoder.pt`) | `checkpoints/4danything/` |
 
+### Apple Silicon
+
+Use an arm64 Python 3.12 environment and a PyTorch build with MPS support. From the repository root, run:
+
+```bash
+git submodule update --init --recursive
+uv venv --python 3.12 .venv-mps
+source .venv-mps/bin/activate
+uv pip install -r requirements-mps.txt -e .
+bash scripts/install_pytorch3d_mps.sh
+python scripts/prepare_apple_silicon.py
+bash scripts/download_checkpoints.sh
+```
+
+PyTorch3D builds from source for its geometry utilities. The Mac environment uses PyTorch SDPA and sparse convolutions on MPS, and the Metal fork of gsplat for rendering. The preparation step keeps the portable SAM 3D sources in an ignored directory and can be rerun after a submodule update. The reconstruction moves one group of models at a time onto MPS to limit peak memory use.
+
+The three inference commands accept `--device mps`. Start with a short clip because memory use grows with frame count and object size.
+
+```bash
+python inference/precompute.py --input assets/examples/kangaroo.mp4 --out outputs/kangaroo-mps \
+  --device mps --num-frames 4 --pointmap-resolution 256
+python inference/infer.py --out outputs/kangaroo-mps --device mps
+python inference/visualize.py --out outputs/kangaroo-mps --device mps
+```
+
+Set `--vggt-checkpoint /path/to/vggt_omega_1b_512.pt` to use a local VGGT-Omega checkpoint. Preprocessing also detects `checkpoints/vggt_omega/vggt_omega_1b_512.pt`.
+
 ## 🚀 Quick Start
 
 Run from the repository root. Three steps, each writing into one folder per clip (`outputs/kangaroo/`):

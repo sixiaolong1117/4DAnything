@@ -9,14 +9,18 @@ from PIL import Image
 from anything4d.io.video_input import load_frames, load_masks
 from anything4d.preprocessing.pointmaps import moge_pointmaps, vggt_omega_pointmaps
 from anything4d.preprocessing.segmentation import predict_masks
+from anything4d.runtime import resolve_device
 
 
 def precompute(input, clip_dir, prompt=None, box=None, points=None, prompt_frame=None, masks=None,
                pointmap_model="vggt_omega", pointmaps=None, num_frames=0, stride=1, long_side=854,
-               workspace="checkpoints/sam3d_objscale"):
+               workspace="checkpoints/sam3d_objscale", device="auto", pointmap_resolution=512,
+               vggt_checkpoint=None):
     """Writes <clip_dir>/precompute/: frames/, masks/, pointmaps.npz, cameras.npz, scene.npz (VGGT-Omega only)."""
     P = os.path.join(clip_dir, "precompute")
     os.makedirs(os.path.join(P, "frames"), exist_ok=True)
+    if not (masks and pointmaps):
+        device = resolve_device(device)
 
     ims, _ = load_frames(input, num_frames, stride, long_side)
     names = [f"{t:04d}.png" for t in range(len(ims))]
@@ -27,7 +31,7 @@ def precompute(input, clip_dir, prompt=None, box=None, points=None, prompt_frame
     if masks:
         msks, info = load_masks(masks, names, ims[0].size), {"source": masks}
     else:
-        msks, info = predict_masks(ims, prompt, box, points, prompt_frame)
+        msks, info = predict_masks(ims, prompt, box, points, prompt_frame, device=device)
     os.makedirs(os.path.join(P, "masks"), exist_ok=True)
     for n, m in zip(names, msks):
         Image.fromarray(m.astype(np.uint8) * 255).save(os.path.join(P, "masks", n))
@@ -43,13 +47,14 @@ def precompute(input, clip_dir, prompt=None, box=None, points=None, prompt_frame
         if "cam_c2w" in z:
             c2w = z["cam_c2w"].astype(np.float32)[idx]
     elif pointmap_model == "vggt_omega":
-        pms, Ks, scene = vggt_omega_pointmaps(ims)
+        pms, Ks, scene = vggt_omega_pointmaps(
+            ims, res=pointmap_resolution, device=device, checkpoint=vggt_checkpoint)
         np.savez_compressed(os.path.join(P, "scene.npz"), object_mask=np.stack(
             [np.asarray(Image.fromarray(m.astype(np.uint8) * 255).resize(tuple(scene["proc_hw"][::-1]), Image.NEAREST)) > 127
              for m in msks]), **scene)
         pms, Ks, src, c2w = np.stack(pms), np.stack(Ks), "vggt_omega", scene["cam_c2w"].astype(np.float32)
     else:
-        pms, Ks = moge_pointmaps(workspace, ims, msks)
+        pms, Ks = moge_pointmaps(workspace, ims, msks, device=device)
         pms, Ks, src = np.stack(pms), np.stack(Ks), "moge"
     if pms.shape[-2:] != (H, W):
         pms = torch.nn.functional.interpolate(torch.from_numpy(np.ascontiguousarray(pms)), size=(H, W), mode="nearest").numpy()

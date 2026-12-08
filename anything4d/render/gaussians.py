@@ -2,6 +2,7 @@
 import numpy as np
 import torch
 from scipy.spatial.transform import Rotation as Rot
+from anything4d.runtime import resolve_device
 
 FLIP = np.array([-1.0, -1.0, 1.0])
 
@@ -43,10 +44,14 @@ def look_at(eye, target, up):
     return M
 
 
-def render(g, w2c, K, W, H, bg=(1.0, 1.0, 1.0), mode="RGB", with_alpha=False):
+@torch.no_grad()
+def render(g, w2c, K, W, H, bg=(1.0, 1.0, 1.0), mode="RGB", with_alpha=False, *, device="auto"):
     """gsplat render of one Gaussian set: uint8 HxWx3 (plus float HxW alpha if with_alpha), or (depth, alpha) tensors for ED."""
+    device = resolve_device(device)
+    if device.type not in ("cuda", "mps"):
+        raise RuntimeError("Gaussian rendering requires CUDA or MPS.")
     from gsplat import rasterization
-    T = lambda x: torch.as_tensor(np.ascontiguousarray(x), dtype=torch.float32, device="cuda")
+    T = lambda x: torch.as_tensor(np.ascontiguousarray(x), dtype=torch.float32, device=device)
     out, alpha, _ = rasterization(T(g["xyz"]), T(g["quat"]), T(g["scale"]), T(g["opacity"]), T(g["rgb"]),
                                   T(w2c)[None], T(K)[None], W, H, backgrounds=T(bg)[None] if mode == "RGB" else None,
                                   render_mode=mode, packed=False)

@@ -7,9 +7,13 @@ are unchanged, so pretrained SAM-3D / TRELLIS checkpoints warm-start 1:1. Ported
 `structured_latent_flow.ChunkedSparseConv3d`; only the import base differs (SAM-3D's `sp`).
 """
 import torch
-from spconv.pytorch import SubMConv3d
-
 from sam3d_objects.model.backbone.tdfy_dit.modules import sparse as sp
+from anything4d.external.sam3d import uses_portable_sam3d
+
+if uses_portable_sam3d():
+    from anything4d.external.sparse_torch import SubMConv3d
+else:
+    from spconv.pytorch import SubMConv3d
 
 _CONV_CHUNK_SAFETY = 4
 
@@ -56,6 +60,8 @@ def chunkify_subm_convs(model: torch.nn.Module) -> int:
     """Swap every stride-1 (submanifold) `sp.SparseConv3d` in `model` to `ChunkedSparseConv3d`
     in place (only `__class__` changes — no new attributes, weights untouched). Returns the count.
     Strided convs (patchify uses a separate `SparseDownsample`, not SparseConv3d) are left alone."""
+    if uses_portable_sam3d():
+        return 0
     n = 0
     for m in model.modules():
         if type(m) is sp.SparseConv3d and isinstance(getattr(m, "conv", None), SubMConv3d):

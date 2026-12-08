@@ -1,1 +1,5 @@
-from anything4d.external import sam3d  # noqa: F401
+import os
+import platform
+
+if platform.system() == "Darwin" and platform.machine() == "arm64":
+    os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")

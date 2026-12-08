@@ -3,3 +3,5 @@ __pycache__/
 *.egg-info/
 checkpoints/
 outputs/
+.sam3d-portable/
+.venv-mps/

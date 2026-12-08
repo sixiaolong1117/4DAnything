@@ -4,12 +4,18 @@ Per frame it predicts shape + layout (R,t,s), samples the SLat, decodes Gaussian
 space, and places each frame in camera space with the predicted layout.
 """
 import os
+from contextlib import contextmanager
 from typing import Any, Dict, List, Optional, Union
 
 import numpy as np
 import torch
 from omegaconf import OmegaConf
 from PIL import Image
+
+from anything4d.external.sam3d import configure_sam3d
+from anything4d.runtime import empty_cache, inference_autocast, resolve_device
+
+configure_sam3d()
 
 from sam3d_objects.pipeline.inference_pipeline import InferencePipeline
 from sam3d_objects.pipeline.inference_utils import (
@@ -22,9 +28,9 @@ from sam3d_objects.model.backbone.tdfy_dit.modules import sparse as sp
 from anything4d.model.build import build_model, partial_warm_start
 
 
-def _overlay_ckpt(model: torch.nn.Module, path: str, tag: str) -> None:
+def _overlay_ckpt(model: torch.nn.Module, path: str, tag: str, *, mmap=False) -> None:
     """Load a 4DAnything backbone state_dict on top of the SAM 3D Objects weights."""
-    sd = torch.load(path, map_location="cpu", weights_only=True)
+    sd = torch.load(path, map_location="cpu", weights_only=True, mmap=mmap)
     missing, unexpected = model.load_state_dict(sd, strict=False)
     missing = [k for k in missing if not k.endswith(".freqs")]
     print(f"[{tag}] overlaid {path}: missing={len(missing)} unexpected={len(unexpected)}")
@@ -74,7 +80,7 @@ class VideoTo4DPipeline(InferencePipeline):
                             if torch.is_tensor(v) and v.ndim > 0 and v.shape[0] == B else v)
             outs.append(condition_embedder(*[sl(v) for v in args],
                                            **{k: sl(v) for k, v in kwargs.items()}))
-            torch.cuda.empty_cache()
+            empty_cache(self.device)
         if not torch.is_tensor(outs[0]):
             return super().embed_condition(condition_embedder, *args, **kwargs)
         return torch.cat(outs, dim=0), None, None
@@ -90,7 +96,7 @@ class VideoTo4DPipeline(InferencePipeline):
         warm_start_ss: Optional[str] = None,
         warm_start_slat: Optional[str] = None,
         use_pointmap: bool = False,
-        device: str = "cuda",
+        device: str = "auto",
         pipeline_yaml: str = "pipeline.yaml",
         infer_dtype: Optional[str] = None,
         shared_noise: str = "all",
@@ -104,11 +110,21 @@ class VideoTo4DPipeline(InferencePipeline):
         `shared_noise`: "all" shares the initial noise of shape, layout and SLat across frames
         (our recipe), "layout" only the layout draws, "none" is the released per-frame reseed.
         """
+        device = resolve_device(device)
+        offload = device.type == "mps"
+        load_device = torch.device("cpu") if offload else device
         cfg = OmegaConf.load(os.path.join(workspace_dir, pipeline_yaml))
         cfg.workspace_dir = workspace_dir
         cfg.compile_model = False
         cfg._target_ = "anything4d.pipeline.video_to_4d.VideoTo4DPipeline"
-        cfg.device = device
+        cfg.device = str(load_device)
+        if device.type != "cuda":
+            cfg.slat_decoder_mesh_config_path = None
+            cfg.slat_decoder_mesh_ckpt_path = None
+            cfg.slat_decoder_gs_4_config_path = None
+            cfg.slat_decoder_gs_4_ckpt_path = None
+            cfg.decode_formats = ["gaussian"]
+            infer_dtype = infer_dtype or ("bf16" if offload else "fp32")
         if infer_dtype:
             cfg.dtype = {"bf16": "bfloat16", "fp16": "float16", "fp32": "float32"}.get(infer_dtype, infer_dtype)
             cfg.shape_model_dtype = cfg.dtype
@@ -119,23 +135,25 @@ class VideoTo4DPipeline(InferencePipeline):
 
         from hydra.utils import instantiate
         pipe: "VideoTo4DPipeline" = instantiate(cfg, _recursive_=True)
+        pipe.device = device
+        pipe.offload_models = offload
         pipe.use_pointmap = use_pointmap
 
-        ss_model = build_model(ss_model_cfg).to(device).eval()
-        slat_model = build_model(slat_model_cfg).to(device).eval()
         ws_ss = warm_start_ss or ss_model_cfg.get("warm_start_ckpt")
         ws_slat = warm_start_slat or slat_model_cfg.get("warm_start_ckpt")
-        if ws_ss:
-            partial_warm_start(ss_model, ws_ss)
-        if ws_slat:
-            partial_warm_start(slat_model, ws_slat)
-        if ss_ckpt:
-            _overlay_ckpt(ss_model, ss_ckpt, tag="ss_flow")
-        if slat_ckpt:
-            _overlay_ckpt(slat_model, slat_ckpt, tag="slat_flow")
-
-        pipe.models["ss_generator"].reverse_fn.backbone = ss_model
-        pipe.models["slat_generator"].reverse_fn.backbone = slat_model
+        for tag, model_cfg, warm_start, checkpoint in (
+            ("ss", ss_model_cfg, ws_ss, ss_ckpt), ("slat", slat_model_cfg, ws_slat, slat_ckpt),
+        ):
+            flow = pipe.models[f"{tag}_generator"].reverse_fn
+            if offload:
+                # Release the image backbone before constructing the video variant.
+                del flow.backbone
+            model = build_model(model_cfg).to(load_device).eval()
+            if warm_start:
+                partial_warm_start(model, warm_start, mmap=offload)
+            if checkpoint:
+                _overlay_ckpt(model, checkpoint, tag=f"{tag}_flow", mmap=offload)
+            flow.backbone = model
         modes = {"none": {"shape": False, "layout": False},
                  "layout": {"shape": False, "layout": True},
                  "all": {"shape": True, "layout": True}}
@@ -153,6 +171,23 @@ class VideoTo4DPipeline(InferencePipeline):
                 if emb is not None and hasattr(emb, "force_drop_modalities"):
                     emb.force_drop_modalities = ["pointmap", "rgb_pointmap"]
         return pipe
+
+    @contextmanager
+    def _inference_stage(self, models, conditioner=None):
+        if not getattr(self, "offload_models", False):
+            yield
+            return
+        modules = [self.models[key] for key in models]
+        if conditioner and self.condition_embedders[conditioner] is not None:
+            modules.append(self.condition_embedders[conditioner])
+        try:
+            for module in modules:
+                module.to(self.device)
+            yield
+        finally:
+            for module in modules:
+                module.to("cpu")
+            empty_cache(self.device)
 
     def _batch_inputs(self, images: List[np.ndarray], masks, preprocessor,
                       pointmaps=None) -> Dict[str, torch.Tensor]:
@@ -202,7 +237,7 @@ class VideoTo4DPipeline(InferencePipeline):
         image = ss_input_dict["image"]
         bs = image.shape[0]
         with torch.no_grad():
-            with torch.autocast(device_type="cuda", dtype=self.shape_model_dtype):
+            with inference_autocast(self.device, self.shape_model_dtype):
                 backbone = ss_generator.reverse_fn.backbone
                 latent_shape_dict = {
                     k: (bs,) + (v.pos_emb.shape[0], v.input_layer.in_features)
@@ -265,7 +300,7 @@ class VideoTo4DPipeline(InferencePipeline):
                 f"shared texture noise requested but per-frame sizes are unavailable: "
                 f"num_frames={num_frames} but coords hold {len(fid)} frame-major runs "
                 f"(empty or non-contiguous frames). Refusing to run with unshared SLat noise.")
-        with torch.autocast(device_type="cuda", dtype=self.dtype):
+        with inference_autocast(self.device, self.dtype):
             with torch.no_grad():
                 condition_args, condition_kwargs = self.get_condition_input(
                     self.condition_embedders["slat_condition_embedder"],
@@ -349,24 +384,33 @@ class VideoTo4DPipeline(InferencePipeline):
         num_frames = num_frames or F
         if masks is None:
             masks = [None] * F
-        formats = list(decode_formats or self.decode_formats)
+        formats = list(self.decode_formats if decode_formats is None else decode_formats)
         use_pm = getattr(self, "use_pointmap", False) and pointmaps is not None
 
-        with self.device:
+        with torch.device("cpu"):
             ss_input = self._batch_inputs(images, masks, self.ss_preprocessor,
                                           pointmaps=pointmaps if use_pm else None)
             slat_input = self._batch_inputs(images, masks, self.slat_preprocessor)
+
+        with self.device:
             torch.manual_seed(seed)
 
-            ss_ret = self.sample_sparse_structure(ss_input, num_frames=num_frames)
+            with self._inference_stage(("ss_generator", "ss_decoder"), "ss_condition_embedder"):
+                ss_ret = self.sample_sparse_structure(ss_input, num_frames=num_frames)
             scene = ((ss_input["pointmap_scale"], ss_input["pointmap_shift"])
                      if use_pm and "pointmap_scale" in ss_input else None)
             layout = self._decode_layout(ss_ret, F, scene=scene)
 
             coords = ss_ret["coords"]
-            slat = self.sample_slat(slat_input, coords, num_frames=num_frames, framestep=framestep,
-                                    return_normalized=False)
-            outputs = self.decode_slat(slat, formats)
+            with self._inference_stage(("slat_generator",), "slat_condition_embedder"):
+                slat = self.sample_slat(slat_input, coords, num_frames=num_frames, framestep=framestep,
+                                        return_normalized=False)
+            outputs = {}
+            if formats:
+                decoder_keys = {"gaussian": "slat_decoder_gs", "gaussian_4": "slat_decoder_gs_4",
+                                "mesh": "slat_decoder_mesh"}
+                with self._inference_stage(tuple(decoder_keys[fmt] for fmt in formats)):
+                    outputs = self.decode_slat(slat, formats)
 
             out: Dict[str, Any] = {"coords": coords, "slat": slat}
             for k in ("gaussian", "mesh"):
